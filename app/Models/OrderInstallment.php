@@ -20,6 +20,13 @@ class OrderInstallment extends Model
         'notes',
     ];
 
+    protected $hidden = [
+        'cheque_image_path',
+        'cheque_number',
+        'cheque_bank',
+        'cheque_holder',
+    ];
+
     protected $casts = [
         'amount' => 'decimal:2',
         'due_date' => 'date',

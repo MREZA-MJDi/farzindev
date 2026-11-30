@@ -364,6 +364,14 @@
 
 
                         {{-- Installments --}}
+                        @if($order->status === 'pending' || ($order->status === 'processing' && $isInstallment))
+                            @if($order->payment_status !== 'paid' && (!$isInstallment || $order->installments->isNotEmpty()))
+                                <a class="block font-semibold underline" href="{{ $isInstallment ? route('checkout.installment', $order) : route('checkout.payment', $order) }}">
+                                    {{ $isInstallment ? 'پیگیری درخواست خرید با چک' : 'ادامه پرداخت سفارش' }}
+                                </a>
+                            @endif
+                        @endif
+
                         @if($isInstallment && $order->installments->isNotEmpty())
 
                             <div class="overflow-hidden rounded-[2rem] border border-[var(--livora-border)] bg-[var(--livora-ink)] text-white">

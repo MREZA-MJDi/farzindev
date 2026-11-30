@@ -200,6 +200,8 @@
                 'order' => $order,
             ])
 
+            @include('admin.orders.partials.cheques', ['order' => $order])
+
             @include('admin.orders.partials.payment', [
                 'order' => $order,
             ])

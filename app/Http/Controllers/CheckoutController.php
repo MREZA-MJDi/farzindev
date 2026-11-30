@@ -261,7 +261,7 @@ class CheckoutController extends Controller
     }
 
     /**
-     * Start DigiPay / SnapPay / TorobPay installment payment.
+     * Start an external gateway payment for this order.
      */
     public function startInstallmentPayment(
         Request $request,
@@ -277,7 +277,7 @@ class CheckoutController extends Controller
             'gateway' => [
                 'required',
                 'string',
-                'in:digipay,snappay,torobpay',
+                'in:bitpay,digipay,snappay,torobpay',
             ],
         ]);
 
@@ -353,7 +353,7 @@ class CheckoutController extends Controller
                 )
                 ->with(
                     'success',
-                    'طرح خرید اقساطی برای سفارش ایجاد شد.'
+                    'برای ادامه خرید اقساطی، وضعیت درخواست چک را بررسی کنید.'
                 );
 
         } catch (Throwable $e) {
@@ -411,6 +411,7 @@ class CheckoutController extends Controller
             in_array(
                 $gateway,
                 [
+                    'bitpay',
                     'digipay',
                     'snappay',
                     'torobpay',

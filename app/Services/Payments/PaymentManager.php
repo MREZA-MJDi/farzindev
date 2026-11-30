@@ -3,6 +3,7 @@
 namespace App\Services\Payments;
 
 use App\Services\Payments\Contracts\InstallmentPaymentGatewayInterface;
+use App\Services\Payments\Gateways\BitPayGateway;
 use App\Services\Payments\Gateways\DigiPayGateway;
 use App\Services\Payments\Gateways\SnapPayGateway;
 use App\Services\Payments\Gateways\TorobPayGateway;
@@ -14,50 +15,30 @@ class PaymentManager
      * Provider adapters listed here must implement the provider's actual
      * signed/authenticated merchant API contract and verified callback flow.
      *
-     * The current gateway classes still use generic placeholder payloads, so
-     * no provider is eligible for live charging yet. Credentials and an
-     * environment flag must never be enough to expose a fake payment flow.
-     */
-    private const LIVE_API_ADAPTERS = [];
-
-    /**
-     * A provider is live only after the official API contract has been
-     * mapped, enabled, and supplied with secure connection settings.
-     * Placeholder endpoints alone must never enable charging.
+     * Placeholder adapters remain disabled until their contracts are mapped.
      */
     public function isReady(string $gateway): bool
     {
-        $gateway = strtolower($gateway);
-        if (! in_array($gateway, self::LIVE_API_ADAPTERS, true)) {
+        if (strtolower($gateway) !== 'bitpay' || config('payment.bitpay.enabled') !== true) {
             return false;
         }
 
-        $config = config('payment.' . $gateway, []);
-        $baseUrl = (string) ($config['base_url'] ?? '');
-        $callbackUrl = (string) ($config['callback_url'] ?? '');
-        $base = parse_url($baseUrl);
-        $callback = parse_url($callbackUrl);
-        $endpoints = $config['endpoints'] ?? [];
-        $directCredentialsReady = filled($config['api_key'] ?? null)
-            || filled($config['access_token'] ?? null);
-        $clientCredentialsReady = filled($config['client_id'] ?? null)
-            && filled($config['client_secret'] ?? null);
-        $credentialsReady = filled($config['merchant_id'] ?? null)
-            && ($directCredentialsReady || $clientCredentialsReady);
+        $key = config('payment.bitpay.api_key');
+        $url = config('payment.bitpay.callback_url');
+        if (! is_string($key) || ! preg_match('/^\S{52}$/D', $key)
+            || ! is_string($url) || filter_var($url, FILTER_VALIDATE_URL) === false
+        ) {
+            return false;
+        }
 
-        return ($config['enabled'] ?? false) === true
-            && ($config['api_contract_confirmed'] ?? false) === true
-            && is_array($base)
-            && strtolower((string) ($base['scheme'] ?? '')) === 'https'
-            && filled($base['host'] ?? null)
-            && filter_var($baseUrl, FILTER_VALIDATE_URL) !== false
-            && is_array($callback)
-            && strtolower((string) ($callback['scheme'] ?? '')) === 'https'
-            && filled($callback['host'] ?? null)
-            && filter_var($callbackUrl, FILTER_VALIDATE_URL) !== false
-            && filled($endpoints['create'] ?? null)
-            && filled($endpoints['verify'] ?? null)
-            && $credentialsReady;
+        $callback = parse_url($url);
+
+        return ($callback['scheme'] ?? '') === 'https'
+            && ! isset($callback['user'])
+            && ! isset($callback['pass'])
+            && ! isset($callback['query'])
+            && ! isset($callback['fragment'])
+            && ($callback['path'] ?? '') === '/checkout/payment/callback/bitpay';
     }
 
     /**
@@ -67,6 +48,7 @@ class PaymentManager
         string $gateway
     ): InstallmentPaymentGatewayInterface {
         return match (strtolower($gateway)) {
+            'bitpay' => app(BitPayGateway::class),
             'digipay' =>
             app(DigiPayGateway::class),
 

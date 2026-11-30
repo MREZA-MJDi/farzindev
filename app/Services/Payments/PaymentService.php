@@ -5,8 +5,10 @@ namespace App\Services\Payments;
 use App\Models\Order;
 use App\Models\Payment;
 use App\Services\Inventory\InventoryReservationService;
+use App\Services\Payments\Gateways\BitPayGateway;
 use Illuminate\Database\Eloquent\Builder;
 use Illuminate\Support\Facades\DB;
+use Illuminate\Support\Facades\Log;
 use RuntimeException;
 use Throwable;
 
@@ -19,20 +21,12 @@ class PaymentService
     }
 
     /**
-     * Start an external gateway payment.
-     *
-     * IMPORTANT:
-     * External gateway payments are "online" payments.
-     *
-     * Livora internal cheque-based installment plans are handled
-     * separately by InstallmentPlanService.
+     * Start a full payment or the approved BitPay cheque deposit.
      */
     public function startInstallmentPayment(
         Order $order,
         string $gateway
     ): array {
-        $this->validateOrderForPayment($order);
-
         $gateway = $this->normalizeGateway($gateway);
 
         $gatewayService = $this->paymentManager->driver(
@@ -61,7 +55,7 @@ class PaymentService
             // Revalidate against the current locked order. The model passed
             // into this method may have been loaded before a cancellation or
             // another payment attempt completed.
-            $this->validateOrderForPayment($lockedOrder);
+            $this->validateOrderForPayment($lockedOrder, $gateway);
 
             if ($lockedOrder->payments()->where('status', 'paid')->exists()) {
                 throw new RuntimeException(
@@ -72,13 +66,24 @@ class PaymentService
             // Never open two live gateway sessions for one order. Both could
             // succeed and charge the customer twice. Failed attempts can be
             // retried; stale attempts are closed by orders:expire-unpaid.
-            if ($lockedOrder->payments()->whereIn('status', ['pending', 'initiated'])->exists()) {
+            $active = $lockedOrder->payments()->whereIn('status', ['pending', 'initiated'])->first();
+            if ($active) {
+                if ($gateway === 'bitpay' && $active->gateway === 'bitpay' && $active->status === 'initiated') {
+                    return $active;
+                }
+
                 throw new RuntimeException(
                     'برای این سفارش یک پرداخت در حال انجام است. وضعیت همان پرداخت را بررسی کنید.'
                 );
             }
 
-            $amount = $this->normalizeAmount($lockedOrder->total);
+            $cash = $lockedOrder->payment_method === 'installment'
+                ? $lockedOrder->installments()->where('type', 'cash')->where('status', 'pending')->firstOrFail()
+                : null;
+            $amount = $this->normalizeAmount($cash?->amount ?? $lockedOrder->total);
+            if ($gateway === 'bitpay' && $amount < 500) {
+                throw new RuntimeException('حداقل مبلغ پرداخت بیت‌پی ۵۰۰ تومان است.');
+            }
 
             if ($amount <= 0) {
                 throw new RuntimeException(
@@ -97,18 +102,19 @@ class PaymentService
             // A previous failed/cancelled attempt may have released the
             // reservation. Re-reserve under row locks before opening a new
             // gateway attempt; failure prevents sending the customer to pay.
-            $this->inventoryReservationService->reserveForOrder($lockedOrder);
+            if ($lockedOrder->inventory_issue_at !== null) {
+                throw new RuntimeException('موجودی سفارش نیاز به بررسی دارد.');
+            }
 
-            /*
-             * External provider = online.
-             *
-             * Do NOT store "installment" here.
-             * "installment" is reserved for Livora's own
-             * cheque-based installment flow.
-             */
+            $this->inventoryReservationService->reserveForOrder($lockedOrder);
+            if ($gateway === 'bitpay') {
+                $lockedOrder->forceFill(['inventory_reserved_at' => now()])->save();
+            }
+
+            // The provider pays only the deposit on a cheque order.
             $lockedOrder->update([
-                'payment_method' => 'online',
-                'payment_provider' => $gateway,
+                'payment_method' => $cash ? 'installment' : 'online',
+                'payment_provider' => $cash ? $lockedOrder->payment_provider : $gateway,
                 'payment_status' => 'pending',
             ]);
 
@@ -124,7 +130,8 @@ class PaymentService
                 'status' => 'pending',
 
                 'metadata' => [
-                    'payment_method' => 'online',
+                    'payment_method' => $cash ? 'installment' : 'online',
+                    'cash_installment_id' => $cash?->id,
 
                     'payment_flow' => 'external_gateway',
 
@@ -136,6 +143,15 @@ class PaymentService
                 ],
             ]);
         });
+
+        if ($gatewayService instanceof BitPayGateway && $payment->status === 'initiated') {
+            $reference = substr((string) $payment->authority, strlen('bitpay:'));
+            if (! $this->paymentManager->isReady($gateway) || ! BitPayGateway::validReference($reference)) {
+                throw new RuntimeException('امکان ادامه پرداخت قبلی وجود ندارد.');
+            }
+
+            return ['success' => true, 'redirect_url' => $gatewayService->paymentUrl($reference)];
+        }
 
         /*
         |--------------------------------------------------------------------------
@@ -261,6 +277,12 @@ class PaymentService
                     $result['data'] ?? [],
             ];
         } catch (Throwable $e) {
+            if ($gateway === 'bitpay') {
+                Log::warning('BitPay initiation outcome is unknown.', ['payment_id' => $payment->id, 'exception' => $e::class]);
+
+                return ['success' => false, 'message' => 'نتیجه شروع پرداخت مشخص نیست. وضعیت سفارش را پیگیری کنید.'];
+            }
+
             report($e);
 
             $this->markPaymentAsFailed(
@@ -300,6 +322,10 @@ class PaymentService
         $gateway = $this->normalizeGateway(
             $gateway
         );
+
+        if ($gateway === 'bitpay') {
+            return $this->handleBitPayCallback($callbackData);
+        }
 
         $payment =
             $this->findPaymentFromCallback(
@@ -457,7 +483,6 @@ class PaymentService
             report($e);
 
             /*
-             * Important:
              * If verification reached a business/security
              * mismatch, payment must not be marked as paid.
              */
@@ -513,6 +538,54 @@ class PaymentService
         }
     }
 
+    private function handleBitPayCallback(array $callbackData): array
+    {
+        $reference = $callbackData['id_get'] ?? null;
+        $transaction = $callbackData['trans_id'] ?? null;
+
+        if (! BitPayGateway::validReference($reference) || ! BitPayGateway::validReference($transaction)) {
+            return ['success' => false, 'message' => 'شناسه بازگشت بیت‌پی معتبر نیست.'];
+        }
+
+        $payment = Payment::query()->where('gateway', 'bitpay')->where('authority', 'bitpay:'.$reference)->first();
+        if (! $payment) {
+            return ['success' => false, 'message' => 'پرداخت بیت‌پی پیدا نشد.'];
+        }
+
+        if ($payment->isPaid()) {
+            return [
+                'success' => $payment->transaction_id === 'bitpay:'.$transaction,
+                'order_id' => $payment->order_id,
+            ];
+        }
+
+        if (! $this->paymentManager->isReady('bitpay')) {
+            return ['success' => false, 'message' => 'استعلام بیت‌پی در حال حاضر در دسترس نیست.'];
+        }
+
+        try {
+            $result = app(BitPayGateway::class)->verifyCallback($payment, (string) $reference, (string) $transaction);
+            if (! $result['success']) {
+                return $result;
+            }
+
+            $this->validateVerifiedAmount($payment, $result);
+            $this->markPaymentAsPaid($payment, $result['transaction_id']);
+
+            return [
+                'success' => $payment->fresh()->transaction_id === $result['transaction_id'],
+                'order_id' => $payment->order_id,
+            ];
+        } catch (Throwable $exception) {
+            Log::warning('BitPay verification requires reconciliation.', [
+                'payment_id' => $payment->id,
+                'exception' => $exception::class,
+            ]);
+
+            return ['success' => false, 'message' => 'پرداخت هنوز تأیید نشده است. در صورت کسر وجه، شماره تراکنش را به پشتیبانی بدهید.'];
+        }
+    }
+
     /**
      * Verify an existing payment.
      */
@@ -559,15 +632,13 @@ class PaymentService
                 );
 
             if (!($result['success'] ?? false)) {
-                $this->markPaymentAsFailed(
-                    $payment,
-                    $result['message']
-                    ?? 'Payment verification failed.',
-                    [
-                        'verify_response' =>
-                            $result,
-                    ]
-                );
+                if ($gateway !== 'bitpay') {
+                    $this->markPaymentAsFailed(
+                        $payment,
+                        $result['message'] ?? 'Payment verification failed.',
+                        ['verify_response' => $result]
+                    );
+                }
 
                 return [
                     'success' => false,
@@ -1006,6 +1077,14 @@ class PaymentService
                     );
                 }
 
+                $cashId = $lockedPayment->metadata['cash_installment_id'] ?? null;
+                $cash = $cashId ? $order->installments()->where('type', 'cash')->findOrFail($cashId) : null;
+
+                $duplicate = $order->payments()->where('status', 'paid')->exists();
+                if ($duplicate) {
+                    $extraMetadata['duplicate_payment'] = true;
+                }
+
                 $lockedPayment->update([
                     'status' =>
                         'paid',
@@ -1028,21 +1107,27 @@ class PaymentService
                         ),
                 ]);
 
-                /*
-                 * External gateways represent an online payment.
-                 * A successful late callback reopens an expired/cancelled
-                 * order, while InventoryReservationService either safely
-                 * commits the held stock or raises an explicit admin issue.
-                 */
+                if ($duplicate) {
+                    Log::critical('Multiple verified payments for one order.', [
+                        'order_id' => $order->id,
+                        'payment_id' => $lockedPayment->id,
+                    ]);
+
+                    return;
+                }
+
+                if ($cash && $cash->status !== 'paid') {
+                    $cash->forceFill(['status' => 'paid', 'paid_at' => now()])->save();
+                }
+
                 $order->update([
-                    'payment_status' => 'paid',
-
-                    'payment_method' => 'online',
-
-                    'payment_provider' => $lockedPayment->gateway,
-
-                    'status' => $order->status === 'cancelled'
+                    'payment_status' => $cash && $order->installments()->where('status', '!=', 'paid')->exists()
                         ? 'pending'
+                        : 'paid',
+                    'payment_method' => $cash ? 'installment' : 'online',
+                    'payment_provider' => $cash ? $order->payment_provider : $lockedPayment->gateway,
+                    'status' => $order->status === 'cancelled'
+                        ? ($cash ? 'processing' : 'pending')
                         : $order->status,
                 ]);
 
@@ -1087,7 +1172,7 @@ class PaymentService
                 }
 
                 // A concurrent successful attempt or refund must not be downgraded.
-                if (in_array($lockedPayment->status, ['paid', 'refunded'], true)) {
+                if (in_array($lockedPayment->status, ['paid', 'refunded', 'cancelled'], true)) {
                     return;
                 }
 
@@ -1122,17 +1207,14 @@ class PaymentService
         /*
          * A paid attempt always wins.
          */
-        $hasPaid =
-            $order->payments()
-                ->where(
-                    'status',
-                    'paid'
-                )
-                ->exists();
+        $paid = $order->payments()->where('status', 'paid')->get();
 
-        if ($hasPaid) {
+        if ($paid->isNotEmpty()) {
+            $depositOnly = $paid->every(fn (Payment $payment) => isset($payment->metadata['cash_installment_id']));
             $order->update([
-                'payment_status' => 'paid',
+                'payment_status' => $depositOnly && $order->installments()->where('status', '!=', 'paid')->exists()
+                    ? 'pending'
+                    : 'paid',
             ]);
 
             return;
@@ -1276,6 +1358,7 @@ class PaymentService
                     $key,
                     $callbackData
                 )
+                || ! is_scalar($callbackData[$key])
                 || blank($callbackData[$key])
             ) {
                 continue;
@@ -1334,6 +1417,7 @@ class PaymentService
                     $key,
                     $callbackData
                 )
+                || ! is_scalar($callbackData[$key])
                 || blank($callbackData[$key])
             ) {
                 continue;
@@ -1415,10 +1499,9 @@ class PaymentService
             );
         }
 
-        // PaymentService only verifies external gateway attempts. They pay
-        // the full order total; internal cheque/installment plans use their
-        // own service and must not pass through this callback.
-        $orderAmount = $this->normalizeAmount($order->total);
+        $cashId = $payment->metadata['cash_installment_id'] ?? null;
+        $cash = $cashId ? $order->installments()->where('type', 'cash')->findOrFail($cashId) : null;
+        $orderAmount = $this->normalizeAmount($cash?->amount ?? $order->total);
 
         if ($expectedPaymentAmount !== $orderAmount) {
             throw new RuntimeException(
@@ -1431,7 +1514,8 @@ class PaymentService
      * Validate order state before initiating online payment.
      */
     protected function validateOrderForPayment(
-        Order $order
+        Order $order,
+        string $gateway
     ): void {
         if (
             $order->payment_status === 'paid'
@@ -1466,7 +1550,9 @@ class PaymentService
 
         if (
             $order->payment_method === 'installment'
-            && $order->installment_enabled
+            && ($gateway !== 'bitpay' || $order->cheque_review_status !== 'approved'
+                || $order->status !== 'processing'
+                || ! $order->installments()->where('type', 'cash')->where('status', 'pending')->exists())
         ) {
             throw new RuntimeException(
                 'برای این سفارش ابتدا باید فرآیند پرداخت اقساطی ادامه پیدا کند.'

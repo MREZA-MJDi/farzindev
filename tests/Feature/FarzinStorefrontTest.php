@@ -24,6 +24,7 @@ use App\Services\Seo\SeoSettings;
 use Illuminate\Foundation\Testing\RefreshDatabase;
 use Illuminate\Http\UploadedFile;
 use Illuminate\Support\Facades\Hash;
+use Illuminate\Support\Facades\Http;
 use Illuminate\Support\Facades\Cache;
 use Illuminate\Support\Facades\Storage;
 use Tests\TestCase;
@@ -2823,6 +2824,157 @@ class FarzinStorefrontTest extends TestCase
             ->assertViewMissing('lowStockProducts')
             ->assertViewMissing('outOfStockProducts')
             ->assertSee(route('admin.products.index'), false);
+    }
+
+    public function test_bitpay_reuses_attempt_and_verifies_exact_invoice_and_amount_once(): void
+    {
+        $this->enableBitPay();
+        $customer = $this->customer();
+        $order = $this->order($customer);
+        $product = $this->addInventoryItem($order);
+        $verifyUrl = 'https://bitpay.ir/payment/gateway-result-second';
+        Http::preventStrayRequests();
+        Http::fake([
+            'https://bitpay.ir/payment/gateway-send' => Http::response('321'),
+            $verifyUrl => Http::sequence()
+                ->push(['status' => 1, 'factorId' => '999', 'amount' => 10_000_000])
+                ->push(['status' => 11, 'factorId' => '1', 'amount' => 9_999_999])
+                ->push(['status' => 11, 'factorId' => '1', 'amount' => 10_000_000]),
+        ]);
+
+        $start = route('checkout.payment.installment', $order);
+        $this->actingAs($customer)->get(route('checkout.payment', $order))
+            ->assertOk()->assertSee('پرداخت آنلاین با بیت‌پی');
+        $this->post($start, ['gateway' => 'bitpay'])
+            ->assertRedirect('https://bitpay.ir/payment/gateway-321-get');
+        $this->post($start, ['gateway' => 'bitpay'])
+            ->assertRedirect('https://bitpay.ir/payment/gateway-321-get');
+
+        $payment = $order->payments()->sole();
+        $this->assertSame(1, $payment->id);
+        Http::assertSent(fn ($request) => str_ends_with($request->url(), 'gateway-send')
+            && (int) $request['amount'] === 10_000_000
+            && (int) $request['factorId'] === $payment->id);
+        Http::assertSentCount(1);
+        $this->assertSame(9, (int) $product->fresh()->stock);
+
+        auth('web')->forgetUser();
+        $callback = route('checkout.payment.callback', ['gateway' => 'bitpay', 'id_get' => '321', 'trans_id' => '123']);
+        $this->get($callback)->assertSessionHas('error');
+        $this->get($callback)->assertSessionHas('error');
+        $this->assertSame('initiated', $payment->fresh()->status);
+        $this->get($callback)->assertRedirect(route('account.orders.show', $order));
+        $this->get($callback)->assertRedirect(route('account.orders.show', $order));
+
+        Http::assertSentCount(4);
+        $this->assertSame('paid', $order->fresh()->payment_status);
+        $this->assertNotNull($order->fresh()->inventory_committed_at);
+        $this->assertSame('bitpay:123', $payment->fresh()->transaction_id);
+        $this->assertSame(9, (int) $product->fresh()->stock);
+    }
+
+    public function test_cheques_require_owner_and_admin_review_before_bitpay_deposit(): void
+    {
+        $this->enableBitPay();
+        Storage::fake('local');
+        Http::preventStrayRequests();
+        $customer = $this->customer();
+        $admin = $this->admin();
+        $order = $this->order($customer, [
+            'payment_method' => 'installment',
+            'payment_provider' => 'livora',
+            'installment_enabled' => true,
+        ]);
+        $product = $this->addInventoryItem($order);
+        $cash = $order->installments()->create(['type' => 'cash', 'sequence' => 1, 'amount' => 400000]);
+        $cheque = $order->installments()->create(['type' => 'cheque', 'sequence' => 2, 'amount' => 600000]);
+        $submit = route('checkout.cheques.submit', $order);
+        $start = route('checkout.payment.installment', $order);
+        $decide = route('admin.orders.cheques.decide', $order);
+        $download = route('admin.orders.cheques.download', [$order, $cheque]);
+
+        $this->actingAs($this->customer())->post($submit)->assertForbidden();
+        $this->actingAs($customer)->get(route('checkout.installment', $order))
+            ->assertOk()->assertSee('ارسال درخواست بررسی چک')->assertDontSee('پرداخت پیش‌پرداخت با بیت‌پی');
+        $this->post($start, ['gateway' => 'bitpay'])->assertSessionHas('error');
+        $this->assertFalse($order->payments()->exists());
+
+        $submitCheques = function () use ($submit, $cheque) {
+            $png = base64_decode('iVBORw0KGgoAAAANSUhEUgAAAAEAAAABCAQAAAC1HAwCAAAAC0lEQVR42mP8/x8AAwMCAO+jF1sAAAAASUVORK5CYII=');
+
+            return $this->post($submit, ['cheques' => [$cheque->id => [
+                'number' => '123456789',
+                'holder' => 'Test holder',
+                'bank' => 'Test bank',
+                'image' => UploadedFile::fake()->createWithContent('cheque.png', $png),
+            ]]]);
+        };
+
+        $submitCheques()->assertSessionHas('success');
+        $this->assertSame('submitted', $order->fresh()->cheque_review_status);
+        $this->assertSame(9, (int) $product->fresh()->stock);
+        $oldPath = $cheque->fresh()->cheque_image_path;
+        Storage::disk('local')->assertExists($oldPath);
+        $revision = $order->chequeReviewRevision();
+
+        $this->get($download)->assertRedirect(route('admin.login'));
+        $this->actingAs($admin, 'admin')->get(route('admin.orders.show', $order))
+            ->assertOk()->assertSee('تأیید چک‌ها');
+        $this->get($download)->assertDownload();
+        $this->patch($decide, ['decision' => 'rejected', 'revision' => $revision])->assertSessionHas('success');
+        $this->assertSame(10, (int) $product->fresh()->stock);
+
+        $this->actingAs($customer, 'web');
+        $submitCheques()->assertSessionHas('success');
+        Storage::disk('local')->assertMissing($oldPath);
+        $this->actingAs($admin, 'admin')->patch($decide, ['decision' => 'approved', 'revision' => $revision])
+            ->assertSessionHasErrors('decision');
+        $this->patch($decide, ['decision' => 'approved', 'revision' => $order->chequeReviewRevision()])
+            ->assertSessionHas('success');
+        $this->assertSame('processing', $order->fresh()->status);
+        $this->assertSame(9, (int) $product->fresh()->stock);
+        $this->patch(route('admin.orders.status', $order), ['status' => 'shipped'])->assertSessionHas('error');
+
+        Http::fake([
+            'https://bitpay.ir/payment/gateway-send' => Http::response('321'),
+            'https://bitpay.ir/payment/gateway-result-second' => Http::response(['status' => 1, 'factorId' => '1', 'amount' => 4_000_000]),
+        ]);
+        $this->actingAs($customer, 'web')->get(route('checkout.installment', $order))
+            ->assertOk()->assertSee('پرداخت پیش‌پرداخت با بیت‌پی');
+        $this->post($start, ['gateway' => 'bitpay'])->assertRedirect('https://bitpay.ir/payment/gateway-321-get');
+        $this->get(route('checkout.payment.callback', ['gateway' => 'bitpay', 'id_get' => '321', 'trans_id' => '123']))
+            ->assertRedirect(route('account.orders.show', $order));
+
+        $this->assertSame('paid', $cash->fresh()->status);
+        $this->assertSame('pending', $cheque->fresh()->status);
+        $this->assertSame('pending', $order->fresh()->payment_status);
+        $this->assertTrue($order->fresh()->isInternalInstallment());
+        $this->assertNotNull($order->fresh()->inventory_committed_at);
+        $this->assertSame(9, (int) $product->fresh()->stock);
+    }
+
+    private function enableBitPay(): void
+    {
+        config([
+            'payment.bitpay.enabled' => true,
+            'payment.bitpay.api_key' => str_repeat('t', 52),
+            'payment.bitpay.callback_url' => 'https://store.example.test/checkout/payment/callback/bitpay',
+        ]);
+    }
+
+    private function addInventoryItem(Order $order): Product
+    {
+        $product = $this->product($this->category());
+        $order->items()->create([
+            'product_id' => $product->id,
+            'product_name' => $product->name,
+            'sku' => $product->sku,
+            'quantity' => 1,
+            'unit_price' => $order->total,
+            'total' => $order->total,
+        ]);
+
+        return $product;
     }
 
     public function test_inventory_reservations_are_idempotent_and_released_once(): void

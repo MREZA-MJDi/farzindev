@@ -297,6 +297,10 @@ class InventoryReservationService
             throw new RuntimeException('یکی از محصولات سفارش دیگر در پایگاه داده موجود نیست.');
         }
 
+        if ($products->contains(fn (Product $product) => $product->trashed() || $product->status !== 'active')) {
+            throw new RuntimeException('یکی از محصولات این سفارش دیگر قابل خرید نیست.');
+        }
+
         $variants = $variantRequirements === []
             ? collect()
             : ProductVariant::query()

@@ -250,3 +250,23 @@ Before opening the site to customers, verify:
 - Database and uploaded media backups are configured and a restore procedure has been tested.
 
 A successful CI run verifies code/tests/build and creates an archive; it does not verify DNS, TLS, firewall, server permissions, the live catalogue, SMTP delivery or a merchant's payment API.
+
+## BitPay checkout
+
+Request a gateway for the production domain in [the BitPay panel](https://bitpay.ir/user/manageGateway). The published gateway v2.2 contract uses the website API key for payment creation and confirmation. Use the API credential issued for the approved domain. [BitPay gateway v2.2 specification](https://bitpay.ir/codes/PDF/gateway-help-v2.2.pdf)
+
+Set these variables in the server environment or the production `.env`.
+
+```dotenv
+BITPAY_ENABLED=false
+BITPAY_API_KEY=
+BITPAY_CALLBACK_URL=https://your-approved-domain.example/checkout/payment/callback/bitpay
+```
+
+Run `php artisan migrate --force` and rebuild the configuration cache. Use a test credential on the corresponding test domain to verify the return and server-side confirmation. For production, set the approved site's API key and callback URL, set `BITPAY_ENABLED=true` and run `php artisan config:cache` again. Confirm one low-value purchase and match the order, amount and transaction reference against the BitPay panel before accepting customer traffic.
+
+BitPay receives amounts in rials. The application stores the attempt amount in tomans. Confirmation checks the full rial amount against the attempt and the provider's invoice number against the local payment ID. A repeated return reuses the recorded result. A pending browser retry reopens the same gateway session when its reference is available. If BitPay reports an ambiguous result, check the transaction in the BitPay panel. The original return URL can be revisited to repeat server verification. Use the panel for refunds and cancellations.
+
+Cheque images are stored on the private Laravel local disk. Keep `storage/app/private` persistent across releases. Each image accepts up to 3 MiB. Size PHP `post_max_size`, `upload_max_filesize`, `max_file_uploads` and the reverse proxy body limit for the highest cheque count configured in the store. For example, a 30-cheque plan needs a 96 MiB request budget and at least 30 file uploads.
+
+A cheque submission, approval, or initial BitPay payment refreshes the existing reservation window. The hourly expiry job releases stale unpaid reservations. An approved cheque order can proceed to fulfilment once its deposit is confirmed. The deferred cheques retain separate unpaid installment records.

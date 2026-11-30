@@ -2,6 +2,12 @@
 
 return [
 
+    'bitpay' => [
+        'enabled' => (bool) env('BITPAY_ENABLED', false),
+        'api_key' => env('BITPAY_API_KEY'),
+        'callback_url' => env('BITPAY_CALLBACK_URL'),
+    ],
+
     /*
     |--------------------------------------------------------------------------
     | Default Payment Gateway

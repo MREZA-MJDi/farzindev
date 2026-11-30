@@ -50,6 +50,14 @@ class InstallmentPlanService
 
                 $this->validateOrder($lockedOrder);
 
+                if ($lockedOrder->payments()->whereIn('status', ['pending', 'initiated', 'paid'])->exists()) {
+                    throw new RuntimeException('ابتدا وضعیت پرداخت قبلی سفارش را مشخص کنید.');
+                }
+
+                if ($lockedOrder->payment_method === 'installment' && $lockedOrder->installments->isNotEmpty()) {
+                    return $lockedOrder;
+                }
+
                 if ($lockedOrder->items->isEmpty()) {
                     throw new RuntimeException(
                         'سفارش آیتمی ندارد.'
