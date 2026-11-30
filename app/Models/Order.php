@@ -12,6 +12,16 @@ class Order extends Model
 {
     use HasFactory;
 
+    public function chequeReviewRevision(): string
+    {
+        $paths = $this->installments()
+            ->where('type', 'cheque')
+            ->orderBy('id')
+            ->pluck('cheque_image_path');
+
+        return hash('sha256', $paths->toJson());
+    }
+
     protected $fillable = [
         'user_id',
         'order_number',

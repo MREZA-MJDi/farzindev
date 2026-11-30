@@ -10,6 +10,7 @@ use App\Http\Controllers\AuthController;
 use App\Http\Controllers\CartController;
 use App\Http\Controllers\CategoryController;
 use App\Http\Controllers\CheckoutController;
+use App\Http\Controllers\ChequeReviewController;
 use App\Http\Controllers\LocationController;
 use App\Http\Controllers\ContactController;
 use App\Http\Controllers\HomeController;
@@ -296,6 +297,9 @@ Route::middleware(['auth:web', 'customer'])->group(function () {
                 [CheckoutController::class, 'installment']
             )->name('installment');
 
+            Route::post('/installment/{order}/cheques', [ChequeReviewController::class, 'submit'])
+                ->middleware('throttle:5,1')->name('cheques.submit');
+
             Route::post(
                 '/payment/{order}/livora-installment',
                 [CheckoutController::class, 'startInternalInstallment']
@@ -578,6 +582,12 @@ Route::prefix(config('farzin.admin_path', 'admin'))
             'orders/{order}/status',
             [AdminOrderController::class, 'updateStatus']
         )->name('orders.status');
+
+        Route::patch('orders/{order}/cheques', [ChequeReviewController::class, 'decide'])
+            ->name('orders.cheques.decide');
+
+        Route::get('orders/{order}/cheques/{installment}', [ChequeReviewController::class, 'download'])
+            ->name('orders.cheques.download');
 
 
         /*

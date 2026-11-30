@@ -113,11 +113,11 @@ class OrderController extends Controller
     ): RedirectResponse {
         $status = $request->validated('status');
 
-        $requiresRefundFirst = DB::transaction(function () use (
+        $error = DB::transaction(function () use (
             $order,
             $status,
             $inventoryReservationService
-        ): bool {
+        ): ?string {
             $lockedOrder = Order::query()
                 ->whereKey($order->id)
                 ->lockForUpdate()
@@ -125,8 +125,42 @@ class OrderController extends Controller
 
             // Cancellation is not a refund. Keep paid orders fulfilment-safe
             // until a verified refund workflow is completed separately.
-            if ($status === 'cancelled' && $lockedOrder->payment_status === 'paid') {
-                return true;
+            if ($status === 'cancelled' && (
+                $lockedOrder->payment_status === 'paid'
+                || $lockedOrder->payments()->where('status', 'paid')->exists()
+                || $lockedOrder->installments()->where('status', 'paid')->exists()
+            )) {
+                return 'این سفارش پرداخت موفق دارد. ابتدا بازپرداخت را پیگیری کنید.';
+            }
+
+            if ($status === 'cancelled' && $lockedOrder->payments()->whereIn('status', ['pending', 'initiated'])->exists()) {
+                return 'پرداخت سفارش در حال بررسی است. ابتدا وضعیت تراکنش را مشخص کنید.';
+            }
+
+            if (in_array($status, ['processing', 'shipped', 'delivered'], true) && $lockedOrder->inventory_issue_at !== null) {
+                return 'ابتدا مشکل موجودی سفارش را برطرف کنید.';
+            }
+
+            if ($lockedOrder->status === 'cancelled' && $status !== 'cancelled'
+                && ($lockedOrder->payment_provider === 'bitpay' || $lockedOrder->payment_method === 'installment')
+            ) {
+                return 'این سفارش لغو شده است. وضعیت پرداخت را جداگانه بررسی کنید.';
+            }
+
+            if ($lockedOrder->payment_method === 'online' && in_array($status, ['shipped', 'delivered'], true)
+                && $lockedOrder->payment_status !== 'paid'
+            ) {
+                return 'پرداخت کامل سفارش هنوز تأیید نشده است.';
+            }
+
+            if ($lockedOrder->payment_method === 'installment' && in_array($status, ['processing', 'shipped', 'delivered'], true)) {
+                if ($lockedOrder->cheque_review_status !== 'approved') {
+                    return 'ابتدا درخواست خرید با چک را تأیید کنید.';
+                }
+
+                if ($status !== 'processing' && ! $lockedOrder->installments()->where('type', 'cash')->where('status', 'paid')->exists()) {
+                    return 'پیش‌پرداخت سفارش هنوز تأیید نشده است.';
+                }
             }
 
             $lockedOrder->update([
@@ -137,16 +171,11 @@ class OrderController extends Controller
                 $inventoryReservationService->releaseForOrder($lockedOrder);
             }
 
-            return false;
+            return null;
         });
 
-        if ($requiresRefundFirst) {
-            return redirect()
-                ->route('admin.orders.show', $order)
-                ->with(
-                    'error',
-                    'این سفارش پرداخت موفق دارد. لغو سفارش بدون تأیید بازپرداخت مجاز نیست؛ ابتدا بازپرداخت را از مسیر رسمی درگاه پیگیری کنید.'
-                );
+        if ($error !== null) {
+            return redirect()->route('admin.orders.show', $order)->with('error', $error);
         }
 
         return redirect()

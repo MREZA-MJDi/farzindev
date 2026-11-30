@@ -62,6 +62,14 @@
                 'enabled' => app(\App\Services\Payments\PaymentManager::class)->isReady('torobpay'),
                 'badge' => 'TOROBPAY',
             ],
+            ...($order->payment_method === 'online' && app(\App\Services\Payments\PaymentManager::class)->isReady('bitpay') ? [[
+                'key' => 'bitpay',
+                'name' => 'BitPay',
+                'fa_name' => 'پرداخت آنلاین با بیت‌پی',
+                'description' => 'پرداخت کامل مبلغ سفارش در درگاه بانکی',
+                'enabled' => true,
+                'badge' => 'BITPAY',
+            ]] : []),
             [
                 'key' => 'shaparak',
                 'name' => 'Bank Gateway',
@@ -471,12 +479,12 @@
                                         type="submit"
                                         @click="
                                         if (
-                                            !['digipay', 'snappay', 'torobpay'].includes(selected)
+                                            !['bitpay', 'digipay', 'snappay', 'torobpay'].includes(selected)
                                         ) {
                                             $event.preventDefault();
                                         }
                                     "
-                                        :disabled="!['digipay', 'snappay', 'torobpay'].includes(selected)"
+                                        :disabled="!['bitpay', 'digipay', 'snappay', 'torobpay'].includes(selected)"
                                         class="inline-flex w-full items-center justify-center gap-2 rounded-2xl bg-[var(--livora-ink)] px-6 py-4 text-sm font-medium text-white transition hover:bg-[var(--livora-accent)] disabled:cursor-not-allowed disabled:opacity-40"
                                     >
 

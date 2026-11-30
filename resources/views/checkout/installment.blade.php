@@ -42,6 +42,20 @@
             ?? 0
         );
 
+        $canSubmitCheques = $order->status === 'pending'
+            && in_array($order->cheque_review_status, [null, 'rejected'], true);
+
+        $reviewLabel = match ($order->cheque_review_status) {
+            'submitted' => 'در انتظار بررسی مدیر',
+            'approved' => 'تأیید شده',
+            'rejected' => 'رد شده؛ امکان ارسال مجدد وجود دارد',
+            default => 'در انتظار ثبت',
+        };
+
+        if ($order->status === 'cancelled') {
+            $reviewLabel = 'سفارش لغو شده است';
+        }
+
         $cashPaid =
             $cashInstallment?->status === 'paid';
 
@@ -50,7 +64,7 @@
 
     <div
         x-data="{
-        showCheques: false
+        showCheques: true
     }"
         class="overflow-hidden bg-[var(--livora-cream)]"
     >
@@ -165,7 +179,7 @@
 
                                     <p class="mt-3 max-w-xl text-xs leading-7 text-white/50">
                                         مبلغ پیش‌پرداخت ابتدا باید پرداخت و تأیید شود.
-                                        پس از آن، اطلاعات چک‌های باقی‌مانده تکمیل خواهد شد.
+                                        ابتدا اطلاعات چک‌ها را برای بررسی مدیر ثبت کنید.
                                     </p>
 
                                 </div>
@@ -251,19 +265,26 @@
                                 <div class="mt-6 rounded-2xl border border-white/10 bg-white/[0.04] p-4">
 
                                     <p class="text-xs leading-7 text-white/45">
-                                        مرحله اتصال مبلغ پیش‌پرداخت به درگاه پرداخت
-                                        در Backend در حال تکمیل است.
+                                        @if($order->cheque_review_status === 'approved')
+                                            چک‌ها تأیید شده‌اند.
+                                            @unless(app(\App\Services\Payments\PaymentManager::class)->isReady('bitpay'))
+                                                درگاه پیش‌پرداخت هنوز فعال نیست.
+                                            @endunless
+                                        @else
+                                            پیش‌پرداخت پس از تأیید چک‌ها انجام می‌شود.
+                                        @endif
                                     </p>
 
                                 </div>
 
-                                <a
-                                    href="{{ route('checkout.payment', $order) }}"
-                                    class="mt-4 flex w-full items-center justify-center rounded-2xl bg-[var(--livora-white)] px-6 py-4 text-sm font-medium text-[var(--livora-text)] transition hover:bg-[var(--livora-cream)]"
-                                >
-                                    انتخاب درگاه پیش‌پرداخت
-                                </a>
+                            @endif
 
+                            @if(!$cashPaid && $order->status === 'processing' && $order->cheque_review_status === 'approved' && app(\App\Services\Payments\PaymentManager::class)->isReady('bitpay'))
+                                <form class="mt-4" method="POST" action="{{ route('checkout.payment.installment', $order) }}">
+                                    @csrf
+                                    <input type="hidden" name="gateway" value="bitpay">
+                                    <button class="w-full rounded-xl bg-white p-3 font-semibold text-black">پرداخت پیش‌پرداخت با بیت‌پی</button>
+                                </form>
                             @endif
 
                         </div>
@@ -341,7 +362,17 @@
 
                             <div class="p-5 sm:p-7">
 
+                                <p class="mb-4">{{ $reviewLabel }}</p>
+                                @if($errors->any())
+                                    <ul class="mb-4 text-red-700">
+                                        @foreach($errors->all() as $error)
+                                            <li>{{ $error }}</li>
+                                        @endforeach
+                                    </ul>
+                                @endif
                                 @if($chequeInstallments->isNotEmpty())
+                                    <form method="POST" action="{{ route('checkout.cheques.submit', $order) }}" enctype="multipart/form-data">
+                                        @csrf
 
                                     <div class="space-y-4">
 
@@ -383,71 +414,38 @@
 
 
                                                     <span class="w-fit rounded-full bg-[var(--livora-white)] px-3 py-1.5 text-[10px] text-[var(--livora-stone)]">
-                                                    در انتظار ثبت
+                                                    {{ $reviewLabel }}
                                                 </span>
 
                                                 </div>
 
 
-                                                {{-- Future cheque data --}}
-                                                <div class="mt-6 grid gap-4 sm:grid-cols-3">
-
-                                                    <div class="rounded-2xl border border-[var(--livora-border)] bg-[var(--livora-white)] p-4">
-
-                                                        <p class="text-[10px] text-[var(--livora-stone)]">
-                                                            شماره چک
-                                                        </p>
-
-                                                        <p class="mt-2 text-xs font-medium text-[var(--livora-text)]">
-                                                            بعداً ثبت می‌شود
-                                                        </p>
-
+                                                @if($canSubmitCheques)
+                                                    <div class="mt-6 grid gap-4 sm:grid-cols-2">
+                                                        <label>شماره چک
+                                                            <input class="block w-full rounded-lg border p-2" name="cheques[{{ $installment->id }}][number]" inputmode="numeric" maxlength="32" required>
+                                                        </label>
+                                                        <label>بانک
+                                                            <input class="block w-full rounded-lg border p-2" name="cheques[{{ $installment->id }}][bank]" maxlength="100" required>
+                                                        </label>
+                                                        <label>صاحب چک
+                                                            <input class="block w-full rounded-lg border p-2" name="cheques[{{ $installment->id }}][holder]" maxlength="120" required>
+                                                        </label>
+                                                        <label>تصویر چک (حداکثر ۳ مگابایت)
+                                                            <input class="block w-full" type="file" name="cheques[{{ $installment->id }}][image]" accept="image/jpeg,image/png,image/webp" required>
+                                                        </label>
                                                     </div>
-
-
-                                                    <div class="rounded-2xl border border-[var(--livora-border)] bg-[var(--livora-white)] p-4">
-
-                                                        <p class="text-[10px] text-[var(--livora-stone)]">
-                                                            بانک
-                                                        </p>
-
-                                                        <p class="mt-2 text-xs font-medium text-[var(--livora-text)]">
-                                                            بعداً ثبت می‌شود
-                                                        </p>
-
-                                                    </div>
-
-
-                                                    <div class="rounded-2xl border border-dashed border-[var(--livora-border)] bg-[var(--livora-white)] p-4">
-
-                                                        <p class="text-[10px] text-[var(--livora-stone)]">
-                                                            تصویر چک
-                                                        </p>
-
-                                                        <p class="mt-2 text-xs font-medium text-[var(--livora-text)]">
-                                                            بعداً فعال می‌شود
-                                                        </p>
-
-                                                    </div>
-
-                                                </div>
-
-
-                                                <div class="mt-4 rounded-2xl bg-white/60 p-4">
-
-                                                    <p class="text-[10px] leading-6 text-[var(--livora-stone)]">
-                                                        در نسخه فعلی هنوز آپلود و ذخیره اطلاعات چک فعال نشده است.
-                                                        پس از تکمیل Backend، همین بخش به فرم واقعی ثبت شماره چک،
-                                                        بانک، صاحب چک و تصویر متصل می‌شود.
-                                                    </p>
-
-                                                </div>
+                                                @endif
 
                                             </article>
 
                                         @endforeach
 
                                     </div>
+                                        @if($canSubmitCheques)
+                                            <button class="mt-4 rounded-xl bg-[var(--livora-ink)] px-5 py-3 text-white" type="submit">ارسال درخواست بررسی چک</button>
+                                        @endif
+                                    </form>
 
                                 @else
 
@@ -489,19 +487,19 @@
                                 <div class="mt-3 space-y-2 text-xs leading-7 text-[var(--livora-stone)]">
 
                                     <p>
-                                        ۱. مبلغ پیش‌پرداخت پرداخت می‌شود.
+                                        ۱. اطلاعات و تصاویر چک‌ها را ارسال کنید.
                                     </p>
 
                                     <p>
-                                        ۲. اطلاعات چک‌های باقی‌مانده ثبت می‌شود.
+                                        ۲. مدیر اطلاعات چک‌ها را بررسی می‌کند.
                                     </p>
 
                                     <p>
-                                        ۳. مدارک توسط فروشگاه بررسی می‌شود.
+                                        ۳. پس از تأیید چک‌ها، سفارش وارد مرحله پردازش می‌شود.
                                     </p>
 
                                     <p>
-                                        ۴. پس از تأیید، سفارش وارد مرحله نهایی پردازش می‌شود.
+                                        ۴. ارسال سفارش پس از تأیید پیش‌پرداخت انجام می‌شود.
                                     </p>
 
                                 </div>
